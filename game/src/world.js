@@ -1,380 +1,313 @@
-// The game's rules and state, with no drawing and no browser in it: Pip the firefly, the maze,
-// the embers, the exit gate, the drifting wisps, levels, the timer, moves, lives and score, and
-// the fog-of-war map of explored cells. step() advances one fixed step and returns what happened
-// as bit flags, so the caller can react without the world knowing about screens or sound.
-// Nothing here allocates after createWorld returns, and nothing here touches window or document,
-// so Node can import this file and play a whole level headlessly.
+// Lantern Maze — world state: movement, embers, wisps, exit, levels, timer.
+// Pure logic: no DOM, no canvas, no Audio. Safe to load in Node for
+// headless simulation. The browser shell (main.js) drives it on a timer.
 
-import { LEVEL_SIZES, FINAL_LEVEL, LIVES, MAZE_AREA, PLAYER, SCORE, embersForLevel, wispsForLevel, wispSpeedForLevel } from './config.js';
-import { createRandom, randomInt } from './random.js';
-import { bfsDistances, bfsPath, cellIndex, generateMaze, inBounds, isOpen, openNeighbours } from './maze.js';
+import { levelSpec, PLAYER, SCORING } from './config.js';
+import { mulberry32, randInt, shuffle } from './random.js';
+import { generateMaze, isOpen, bfsDistances, findPath, farthestJunction, FLOOR } from './maze.js';
 
-export const EVENT_EMBER = 1;
-export const EVENT_HIT = 2;
-export const EVENT_EXIT_OPEN = 4;
-export const EVENT_LEVEL = 8;
-export const EVENT_OVER = 16;
-export const EVENT_WIN = 32;
+export const START = { x: 1, y: 1 };
 
-export const STATUS_PLAYING = 'playing';
-export const STATUS_LEVEL = 'level';
-export const STATUS_OVER = 'over';
-export const STATUS_WIN = 'win';
+function key(x, y) {
+  return x + ',' + y;
+}
 
-/** Where Pip starts every level: the maze's top-left corner. */
-const START = { x: 0, y: 0 };
+// Build one level. seed fixes the maze; levelIndex picks the spec.
+export function createWorld(levelIndex, seed) {
+  const spec = levelSpec(levelIndex);
+  const rng = mulberry32(seed + levelIndex * 7919);
+  const grid = generateMaze(spec.size, rng);
+  const dist = bfsDistances(grid, START.x, START.y);
 
-export function createWorld(seed) {
-  let random = createRandom(seed);
-  const state = {
-    seed,
-    status: STATUS_PLAYING,
-    level: 1,
-    endless: false,
-    maze: null,
-    origin: { x: 0, y: 0, cell: 32 },
-    player: { cx: 0, cy: 0, fromX: 0, fromY: 0, toX: 0, toY: 0, progress: 1, moving: false, invulnerable: 0 },
-    embers: [],
-    embersTotal: 0,
-    embersGot: 0,
-    exit: { x: 0, y: 0, open: false },
-    wisps: [],
-    explored: new Uint8Array(0),
-    lives: LIVES,
-    timer: 0,
-    levelTime: 0,
-    moves: 0,
-    score: 0,
-    levelBonus: 0,
-  };
-  // The click-to-walk route, as cells still to step into; empty when walking by keys.
-  let path = [];
+  // Exit: the farthest junction from the start (never a dead end — see
+  // farthestJunction: a gate at the end of a 1-wide pocket can be blocked
+  // by a single wisp with no way past it).
+  const exit = farthestJunction(grid, START.x, START.y);
 
-  function layoutMaze() {
-    const maze = state.maze;
-    const cell = Math.max(10, Math.floor(Math.min(MAZE_AREA.width / maze.cols, MAZE_AREA.height / maze.rows)));
-    state.origin = {
-      x: MAZE_AREA.x + (MAZE_AREA.width - cell * maze.cols) / 2,
-      y: MAZE_AREA.y + (MAZE_AREA.height - cell * maze.rows) / 2,
-      cell,
-    };
+  // Embers: open cells a good walk from the start, spread apart.
+  const candidates = [];
+  for (let y = 1; y < spec.size - 1; y++) {
+    for (let x = 1; x < spec.size - 1; x++) {
+      if (grid[y][x] !== FLOOR) continue;
+      if (dist[y][x] < 6) continue;
+      if (x === exit.x && y === exit.y) continue;
+      candidates.push({ x, y, d: dist[y][x] });
+    }
   }
-
-  /** Mark a cell and its neighbours explored: Pip's lantern light spills one cell around. */
-  function markExplored(x, y) {
-    const maze = state.maze;
-    const mark = (mx, my) => {
-      if (inBounds(maze, mx, my)) state.explored[cellIndex(maze, mx, my)] = 1;
-    };
-    mark(x, y);
-    mark(x + 1, y);
-    mark(x - 1, y);
-    mark(x, y + 1);
-    mark(x, y - 1);
-  }
-
-  function placeEmbers(dist) {
-    const maze = state.maze;
-    const count = embersForLevel(state.level);
-    const candidates = [];
-    for (let y = 0; y < maze.rows; y += 1) {
-      for (let x = 0; x < maze.cols; x += 1) {
-        const d = dist[cellIndex(maze, x, y)];
-        if (d >= 5 && !(x === state.exit.x && y === state.exit.y) && !(x === START.x && y === START.y)) {
-          candidates.push({ x, y, d });
-        }
+  shuffle(rng, candidates);
+  const embers = [];
+  for (const c of candidates) {
+    if (embers.length >= spec.embers) break;
+    let tooClose = false;
+    for (const e of embers) {
+      if (Math.abs(e.x - c.x) + Math.abs(e.y - c.y) < 3) {
+        tooClose = true;
+        break;
       }
     }
-    // Spread the embers out: shuffle, then take the farthest-apart ones greedily.
-    for (let i = candidates.length - 1; i > 0; i -= 1) {
-      const j = randomInt(random, i + 1);
-      [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+    if (!tooClose) embers.push({ x: c.x, y: c.y, taken: false });
+  }
+  // Fallback: if the spread rule starved us, take whatever is left.
+  for (const c of candidates) {
+    if (embers.length >= spec.embers) break;
+    if (!embers.some((e) => e.x === c.x && e.y === c.y)) {
+      embers.push({ x: c.x, y: c.y, taken: false });
     }
-    const picked = [];
-    for (const candidate of candidates) {
-      if (picked.length >= count) break;
-      if (picked.every((p) => Math.abs(p.x - candidate.x) + Math.abs(p.y - candidate.y) >= 3)) picked.push(candidate);
-    }
-    for (const candidate of candidates) {
-      if (picked.length >= count) break;
-      if (!picked.includes(candidate)) picked.push(candidate);
-    }
-    state.embers = picked.map((p) => ({ x: p.x, y: p.y, taken: false }));
-    state.embersTotal = state.embers.length;
-    state.embersGot = 0;
   }
 
-  function placeWisps(dist) {
-    const maze = state.maze;
-    const count = wispsForLevel(state.level);
-    const speed = wispSpeedForLevel(state.level);
-    const candidates = [];
-    for (let y = 0; y < maze.rows; y += 1) {
-      for (let x = 0; x < maze.cols; x += 1) {
-        const d = dist[cellIndex(maze, x, y)];
-        if (d >= 8 && !(x === state.exit.x && y === state.exit.y) && !(x === START.x && y === START.y)) {
-          candidates.push({ x, y });
-        }
+  // Wisps: open cells well away from the start, not on embers or the exit,
+  // not in a dead end (a wisp that starts in a pocket camps the way), and
+  // not in the exit's approach (within 3 steps of the gate — a wisp there
+  // would block the only way out).
+  const exitDist = bfsDistances(grid, exit.x, exit.y);
+  const wispSpots = [];
+  for (let y = 1; y < spec.size - 1; y++) {
+    for (let x = 1; x < spec.size - 1; x++) {
+      if (grid[y][x] !== FLOOR) continue;
+      if (dist[y][x] < 6) continue;
+      if (x === exit.x && y === exit.y) continue;
+      if (exitDist[y][x] <= 3) continue;
+      if (embers.some((e) => e.x === x && e.y === y)) continue;
+      let exits = 0;
+      for (const d of [
+        { x: 0, y: -1 },
+        { x: 1, y: 0 },
+        { x: 0, y: 1 },
+        { x: -1, y: 0 },
+      ]) {
+        if (grid[y + d.y] && grid[y + d.y][x + d.x] === FLOOR) exits++;
       }
+      if (exits < 2) continue;
+      wispSpots.push({ x, y });
     }
-    for (let i = candidates.length - 1; i > 0; i -= 1) {
-      const j = randomInt(random, i + 1);
-      [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
-    }
-    state.wisps = candidates.slice(0, count).map((c) => {
-      const options = openNeighbours(maze, c.x, c.y);
-      const first = options.length > 0 ? options[0] : null;
-      return {
-        cx: c.x, cy: c.y,
-        fromX: c.x, fromY: c.y,
-        toX: first ? first.x : c.x, toY: first ? first.y : c.y,
-        progress: 0, moving: first !== null, speed,
-      };
+  }
+  shuffle(rng, wispSpots);
+  const wisps = [];
+  for (let i = 0; i < spec.wisps && i < wispSpots.length; i++) {
+    wisps.push({
+      x: wispSpots[i].x,
+      y: wispSpots[i].y,
+      px: wispSpots[i].x,
+      py: wispSpots[i].y,
+      ms: spec.wispMs,
+      timer: randInt(rng, 0, spec.wispMs),
+      dir: { x: 0, y: 0 },
     });
   }
 
-  function generateLevel(level) {
-    const size = LEVEL_SIZES[Math.min(level - 1, LEVEL_SIZES.length - 1)];
-    const maze = generateMaze(size, size, random);
-    state.maze = maze;
-    state.explored = new Uint8Array(size * size);
-    const { dist, farthest } = bfsDistances(maze, START.x, START.y);
-    state.exit = { x: farthest.x, y: farthest.y, open: false };
-    placeEmbers(dist);
-    placeWisps(dist);
-    layoutMaze();
-    const player = state.player;
-    player.cx = START.x;
-    player.cy = START.y;
-    player.fromX = START.x;
-    player.fromY = START.y;
-    player.toX = START.x;
-    player.toY = START.y;
-    player.progress = 1;
-    player.moving = false;
-    player.invulnerable = 0;
-    path = [];
-    state.levelTime = 0;
-    markExplored(START.x, START.y);
-  }
-
-  function reset() {
-    random = createRandom(seed);
-    state.status = STATUS_PLAYING;
-    state.level = 1;
-    state.endless = false;
-    state.lives = LIVES;
-    state.timer = 0;
-    state.moves = 0;
-    state.score = 0;
-    state.levelBonus = 0;
-    generateLevel(1);
-  }
-
-  /** The next level after a level-complete screen: the win screen after the final level. */
-  function startNextLevel() {
-    if (state.level >= FINAL_LEVEL && !state.endless) {
-      state.status = STATUS_WIN;
-      return;
-    }
-    state.level += 1;
-    state.status = STATUS_PLAYING;
-    generateLevel(state.level);
-  }
-
-  /** From the win screen: keep going, levels past the final one, score still counting. */
-  function startEndless() {
-    state.endless = true;
-    state.level += 1;
-    state.status = STATUS_PLAYING;
-    generateLevel(state.level);
-  }
-
-  /** Click-to-walk: route Pip to (x, y) along the shortest open corridor. */
-  function setPathTarget(x, y) {
-    if (state.status !== STATUS_PLAYING) return;
-    if (!inBounds(state.maze, x, y)) return;
-    const route = bfsPath(state.maze, state.player.cx, state.player.cy, x, y);
-    path = route.slice(1);
-  }
-
-  function playerCellPosition() {
-    const p = state.player;
-    if (!p.moving) return { x: p.cx, y: p.cy };
-    const t = p.progress;
-    return { x: p.fromX + (p.toX - p.fromX) * t, y: p.fromY + (p.toY - p.fromY) * t };
-  }
-
-  function wispCellPosition(wisp) {
-    if (!wisp.moving) return { x: wisp.cx, y: wisp.cy };
-    const t = wisp.progress;
-    return { x: wisp.fromX + (wisp.toX - wisp.fromX) * t, y: wisp.fromY + (wisp.toY - wisp.fromY) * t };
-  }
-
-  /** Pixel centre of a cell position (fractional while walking), in field coordinates. */
-  function cellToPixel(pos) {
-    const o = state.origin;
-    return { x: o.x + (pos.x + 0.5) * o.cell, y: o.y + (pos.y + 0.5) * o.cell };
-  }
-
-  function playerPixel() {
-    return cellToPixel(playerCellPosition());
-  }
-
-  function tryStep(dx, dy) {
-    const maze = state.maze;
-    const p = state.player;
-    if (p.moving) return false;
-    const nx = p.cx + dx;
-    const ny = p.cy + dy;
-    // Wall bits N/E/S/W are 1/2/4/8; the direction index matches that order.
-    const direction = dy === -1 ? 0 : dx === 1 ? 1 : dy === 1 ? 2 : 3;
-    if (!isOpen(maze, p.cx, p.cy, { wall: [1, 2, 4, 8][direction] }) || !inBounds(maze, nx, ny)) return false;
-    p.fromX = p.cx;
-    p.fromY = p.cy;
-    p.toX = nx;
-    p.toY = ny;
-    p.progress = 0;
-    p.moving = true;
-    return true;
-  }
-
-  function arrivePlayer() {
-    const p = state.player;
-    p.cx = p.toX;
-    p.cy = p.toY;
-    p.moving = false;
-    p.progress = 1;
-    state.moves += 1;
-    markExplored(p.cx, p.cy);
-    let events = 0;
-    for (const ember of state.embers) {
-      if (!ember.taken && ember.x === p.cx && ember.y === p.cy) {
-        ember.taken = true;
-        state.embersGot += 1;
-        state.score += SCORE.ember;
-        events |= EVENT_EMBER;
-        if (state.embersGot === state.embersTotal) {
-          state.exit.open = true;
-          events |= EVENT_EXIT_OPEN;
-        }
-      }
-    }
-    if (state.exit.open && p.cx === state.exit.x && p.cy === state.exit.y) {
-      const timeBonus = Math.max(0, Math.round((SCORE.parSeconds - state.levelTime) * SCORE.timeBonusPerSecond));
-      state.levelBonus = SCORE.levelBonus + timeBonus;
-      state.score += state.levelBonus;
-      state.status = STATUS_LEVEL;
-      events |= EVENT_LEVEL;
-    }
-    return events;
-  }
-
-  function moveWisps(dt) {
-    const maze = state.maze;
-    for (const wisp of state.wisps) {
-      if (!wisp.moving) {
-        const options = openNeighbours(maze, wisp.cx, wisp.cy);
-        if (options.length === 0) continue;
-        const next = options[randomInt(random, options.length)];
-        wisp.fromX = wisp.cx;
-        wisp.fromY = wisp.cy;
-        wisp.toX = next.x;
-        wisp.toY = next.y;
-        wisp.progress = 0;
-        wisp.moving = true;
-        continue;
-      }
-      wisp.progress += dt * wisp.speed;
-      if (wisp.progress < 1) continue;
-      wisp.cx = wisp.toX;
-      wisp.cy = wisp.toY;
-      wisp.progress = 0;
-      // At the new cell: keep drifting, preferring not to turn straight back.
-      const options = openNeighbours(maze, wisp.cx, wisp.cy);
-      const forward = options.filter((o) => !(o.x === wisp.fromX && o.y === wisp.fromY));
-      const choices = forward.length > 0 ? forward : options;
-      if (choices.length === 0) {
-        wisp.moving = false;
-        continue;
-      }
-      const next = choices[randomInt(random, choices.length)];
-      wisp.fromX = wisp.cx;
-      wisp.fromY = wisp.cy;
-      wisp.toX = next.x;
-      wisp.toY = next.y;
-      wisp.progress = 0;
-      wisp.moving = true;
-    }
-  }
-
-  function checkWispHit() {
-    const p = state.player;
-    if (p.invulnerable > 0) return 0;
-    const pp = playerCellPosition();
-    for (const wisp of state.wisps) {
-      const wp = wispCellPosition(wisp);
-      const dx = pp.x - wp.x;
-      const dy = pp.y - wp.y;
-      if (dx * dx + dy * dy < 0.38 * 0.38) {
-        state.lives -= 1;
-        p.cx = START.x;
-        p.cy = START.y;
-        p.fromX = START.x;
-        p.fromY = START.y;
-        p.toX = START.x;
-        p.toY = START.y;
-        p.progress = 1;
-        p.moving = false;
-        p.invulnerable = PLAYER.invulnerable;
-        path = [];
-        markExplored(START.x, START.y);
-        if (state.lives <= 0) {
-          state.status = STATUS_OVER;
-          return EVENT_HIT | EVENT_OVER;
-        }
-        return EVENT_HIT;
-      }
-    }
-    return 0;
-  }
-
-  /**
-   * One fixed step. `dir` is the held keyboard direction { dx, dy } or null; a held key wins
-   * over a click-to-walk route, which is dropped the moment a key steers.
-   */
-  function step(dt, dir) {
-    if (state.status !== STATUS_PLAYING) return 0;
-    let events = 0;
-    state.timer += dt;
-    state.levelTime += dt;
-    const p = state.player;
-    if (p.invulnerable > 0) p.invulnerable = Math.max(0, p.invulnerable - dt);
-
-    if (dir && (dir.dx !== 0 || dir.dy !== 0)) {
-      path = [];
-      tryStep(dir.dx, dir.dy);
-    } else if (!p.moving && path.length > 0) {
-      const next = path[0];
-      const dx = next.x - p.cx;
-      const dy = next.y - p.cy;
-      if (tryStep(dx, dy)) path.shift();
-      else path = [];
-    }
-
-    if (p.moving) {
-      p.progress += dt * PLAYER.speed;
-      if (p.progress >= 1) events |= arrivePlayer();
-    }
-
-    moveWisps(dt);
-    events |= checkWispHit();
-    return events;
-  }
-
-  reset();
-  return {
-    state, reset, step, setPathTarget, startNextLevel, startEndless,
-    playerPixel, playerCellPosition, wispCellPosition, cellToPixel,
+  const world = {
+    levelIndex,
+    level: levelIndex + 1,
+    endless: levelIndex >= 5,
+    seed,
+    spec,
+    grid,
+    size: spec.size,
+    exitDist,
+    player: { x: START.x, y: START.y },
+    embers,
+    exit: { x: exit.x, y: exit.y },
+    wisps,
+    lives: PLAYER.lives,
+    moves: 0,
+    timeMs: 0,
+    score: 0,
+    status: 'playing', // playing | level-clear | game-over | win
+    explored: new Set(),
+    invulnerableMs: 0,
+    events: [], // one-frame event notes for sound/render: 'ember' | 'hit' | 'clear' | 'open'
   };
+  revealAround(world);
+  return world;
+}
+
+// Mark cells within lantern light as explored (fog of war).
+export function revealAround(world) {
+  const r = PLAYER.lanternRadius;
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      if (Math.abs(dx) + Math.abs(dy) > r) continue;
+      const x = world.player.x + dx;
+      const y = world.player.y + dy;
+      if (x >= 0 && y >= 0 && x < world.size && y < world.size) {
+        world.explored.add(key(x, y));
+      }
+    }
+  }
+}
+
+export function embersLeft(world) {
+  let n = 0;
+  for (const e of world.embers) if (!e.taken) n++;
+  return n;
+}
+
+export function exitOpen(world) {
+  return embersLeft(world) === 0;
+}
+
+export function wispAt(world, x, y) {
+  return world.wisps.some((w) => w.x === x && w.y === y);
+}
+
+// Advance timers by dt milliseconds. Moves wisps, ticks the clock,
+// and clears the brief post-hit invulnerability.
+export function updateWorld(world, dt) {
+  if (world.status !== 'playing') return;
+  world.timeMs += dt;
+  if (world.invulnerableMs > 0) world.invulnerableMs -= dt;
+  for (const w of world.wisps) {
+    w.timer -= dt;
+    if (w.timer > 0) continue;
+    // Jitter the interval (±20%) so a wisp's steps never phase-lock with
+    // Pip's wait-and-retreat rhythm at a chokepoint.
+    w.timer += w.ms * (0.8 + Math.random() * 0.4);
+    stepWisp(world, w);
+    if (world.status !== 'playing') return;
+  }
+}
+
+// One wisp step: drift to a random open neighbour, avoiding an immediate
+// about-face when another way exists. Two cells are sacred ground and a
+// wisp never steps onto them: Pip's cell (a drifting wisp that could
+// blunder onto a standing player would make every corridor a coin flip —
+// the hazard is Pip walking into a wisp) and the exit gate itself.
+// Wisps prefer open corridors over dead ends, so they rarely settle in a
+// pocket. A wisp with nowhere else to go holds its ground until Pip
+// steps back and frees the way out.
+function stepWisp(world, w) {
+  const dirs = [
+    { x: 0, y: -1 },
+    { x: 1, y: 0 },
+    { x: 0, y: 1 },
+    { x: -1, y: 0 },
+  ];
+  const options = [];
+  for (const d of dirs) {
+    const nx = w.x + d.x;
+    const ny = w.y + d.y;
+    if (!isOpen(world.grid, nx, ny)) continue;
+    if (nx === world.player.x && ny === world.player.y) continue;
+    if (nx === world.exit.x && ny === world.exit.y) continue;
+    options.push(d);
+  }
+  // Avoid an immediate about-face when another way exists: the wisp
+  // patrols in long straight runs instead of bouncing back and forth in
+  // one corridor, so it covers the maze and clears out of Pip's way.
+  if (options.length > 1) {
+    const forward = options.filter((d) => !(d.x === -w.dir.x && d.y === -w.dir.y));
+    if (forward.length > 0) {
+      options.length = 0;
+      options.push(...forward);
+    }
+  }
+  if (options.length === 0) {
+    // Cornered with nowhere to go (Pip at the only way out, the gate on
+    // the other side): slip across the gate itself to escape. The gate is
+    // a junction, so the wisp steps straight out the other side next
+    // move — it never camps there. Without this, a wisp caught between
+    // Pip and the gate in a 1-wide pocket could never leave, and Pip
+    // could never get past it.
+    if (
+      isOpen(world.grid, world.exit.x, world.exit.y) &&
+      Math.abs(world.exit.x - w.x) + Math.abs(world.exit.y - w.y) === 1
+    ) {
+      const d = { x: world.exit.x - w.x, y: world.exit.y - w.y };
+      w.px = w.x;
+      w.py = w.y;
+      w.x += d.x;
+      w.y += d.y;
+      w.dir = d;
+    }
+    return;
+  }
+  // Prefer steps that are not dead ends.
+  const open = options.filter((d) => {
+    const nx = w.x + d.x;
+    const ny = w.y + d.y;
+    let exits = 0;
+    for (const e of dirs) {
+      if (isOpen(world.grid, nx + e.x, ny + e.y)) exits++;
+    }
+    return exits > 1;
+  });
+  const pool = open.length > 0 ? open : options;
+  const d = pool[Math.floor(Math.random() * pool.length)];
+  w.px = w.x;
+  w.py = w.y;
+  w.x += d.x;
+  w.y += d.y;
+  w.dir = d;
+}
+
+// Try to step Pip by (dx, dy). Returns true when Pip actually moved.
+// Handles ember pickup, the exit gate, and walking into a wisp.
+export function movePlayer(world, dx, dy) {
+  if (world.status !== 'playing') return false;
+  const nx = world.player.x + dx;
+  const ny = world.player.y + dy;
+  if (!isOpen(world.grid, nx, ny)) return false;
+  world.player.x = nx;
+  world.player.y = ny;
+  world.moves += 1;
+  revealAround(world);
+
+  for (const e of world.embers) {
+    if (!e.taken && e.x === nx && e.y === ny) {
+      e.taken = true;
+      world.score += SCORING.ember;
+      world.events.push('ember');
+      if (exitOpen(world)) world.events.push('open');
+    }
+  }
+
+  if (nx === world.exit.x && ny === world.exit.y) {
+    if (exitOpen(world)) {
+      clearLevel(world);
+      return true;
+    }
+    world.events.push('locked');
+  }
+
+  if (wispAt(world, nx, ny)) {
+    hitPlayer(world);
+  }
+  return true;
+}
+
+// Losing a life: back to the start, brief invulnerability. At zero lives
+// the run is over.
+export function hitPlayer(world) {
+  if (world.status !== 'playing') return;
+  if (world.invulnerableMs > 0) return;
+  world.lives -= 1;
+  world.events.push('hit');
+  world.player.x = START.x;
+  world.player.y = START.y;
+  world.invulnerableMs = 1200;
+  revealAround(world);
+  if (world.lives <= 0) {
+    world.status = 'game-over';
+  }
+}
+
+function clearLevel(world) {
+  const timeSec = world.timeMs / 1000;
+  const parBonus = Math.max(0, Math.round((world.spec.par - timeSec) * SCORING.parBonusPerSecond));
+  world.score += SCORING.levelClear + parBonus;
+  world.status = world.levelIndex >= 4 && !world.endless ? 'win' : 'level-clear';
+  world.events.push('clear');
+  world.lastClear = { timeSec, parBonus };
+}
+
+// Shortest route for click-to-walk, from Pip to (tx, ty).
+export function pathTo(world, tx, ty) {
+  return findPath(world.grid, world.player.x, world.player.y, tx, ty);
+}
+
+// Drain the one-frame event notes (sound/render consume them).
+export function drainEvents(world) {
+  const out = world.events;
+  world.events = [];
+  return out;
 }

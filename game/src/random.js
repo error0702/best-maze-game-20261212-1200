@@ -1,9 +1,10 @@
-// A small seeded random number generator (mulberry32): the same seed gives the same maze,
-// which is what makes the screenshot scenes repeatable and the levels fair.
+// Lantern Maze — seeded RNG (mulberry32).
+// Deterministic: the same seed always yields the same stream.
 
-export function createRandom(seed) {
-  let a = seed | 0;
-  return function random() {
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a |= 0;
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
@@ -11,12 +12,23 @@ export function createRandom(seed) {
   };
 }
 
-/** A whole number in [0, n): the next draw of `random`, scaled. */
-export function randomInt(random, n) {
-  return Math.floor(random() * n);
+// Integer in [min, max] inclusive, from a mulberry32 stream.
+export function randInt(rng, min, max) {
+  return min + Math.floor(rng() * (max - min + 1));
 }
 
-/** Pick one element of `items` with `random`. */
-export function randomPick(random, items) {
-  return items[randomInt(random, items.length)];
+// Pick a random element of an array.
+export function randPick(rng, arr) {
+  return arr[Math.floor(rng() * arr.length)];
+}
+
+// Fisher–Yates shuffle, in place, driven by the seeded stream.
+export function shuffle(rng, arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
 }

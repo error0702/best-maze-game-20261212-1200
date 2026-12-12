@@ -1,19 +1,212 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lantern Maze</title>
+<title>Lantern Maze — Pip the firefly</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0d16; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  /* Read aloud, never shown: the status line screen readers announce. */
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  :root {
+    color-scheme: dark;
+    --page: #0b0e1a;
+    --panel: #12172b;
+    --edge: #2a3352;
+    --text: #e8ecf7;
+    --dim: #8b93b0;
+    --gold: #ffb347;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+  }
+  header {
+    width: 100%;
+    max-width: 1100px;
+    padding: 12px 16px 0;
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+  header h1 { margin: 0; font-size: 22px; color: var(--gold); letter-spacing: 2px; }
+  header span { color: var(--dim); font-size: 13px; }
+  #hud {
+    width: 100%;
+    max-width: 1100px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 22px;
+    padding: 10px 16px;
+    font-size: 15px;
+  }
+  #hud b { color: var(--gold); font-weight: 600; }
+  #hud .label { color: var(--dim); margin-right: 4px; }
+  #stage {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+    padding: 0 16px 16px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  #wrap { position: relative; }
+  canvas#game {
+    display: block;
+    background: #000;
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    max-width: min(92vw, 644px);
+    height: auto;
+  }
+  aside {
+    width: 220px;
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    padding: 12px;
+    font-size: 13px;
+    color: var(--dim);
+  }
+  aside h2 { margin: 0 0 8px; font-size: 13px; color: var(--text); letter-spacing: 1px; }
+  canvas#minimap { display: block; width: 100%; border: 1px solid var(--edge); border-radius: 4px; }
+  aside .legend { margin-top: 10px; line-height: 1.7; }
+  aside .legend i {
+    display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    margin-right: 6px; vertical-align: -1px;
+  }
+  .overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    background: rgba(9, 12, 24, 0.88);
+    border-radius: 6px;
+    padding: 24px;
+  }
+  .overlay.hidden { display: none; }
+  .overlay h2 { margin: 0 0 10px; font-size: 30px; color: var(--gold); letter-spacing: 2px; }
+  .overlay p { margin: 6px 0; max-width: 420px; line-height: 1.6; color: var(--text); }
+  .overlay .keys { color: var(--dim); font-size: 14px; }
+  .overlay .cta { margin-top: 14px; color: var(--gold); font-size: 17px; }
+  .overlay .big { font-size: 20px; }
+  footer { padding: 0 16px 18px; color: var(--dim); font-size: 13px; text-align: center; }
+  footer button {
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--edge); border-radius: 4px;
+    padding: 4px 10px; cursor: pointer; font: inherit;
+  }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Lantern Maze: guide Pip the firefly through the dark maze, gather every ember, and reach the glowing exit gate"></canvas>
-<p id="status" role="status" aria-live="polite"></p>
+<header>
+  <h1>🏮 LANTERN MAZE</h1>
+  <span>Pip the firefly carries the last lantern into the dark.</span>
+</header>
+
+<div id="hud">
+  <span><span class="label">Time</span><b id="hud-time">0:00</b></span>
+  <span><span class="label">Moves</span><b id="hud-moves">0</b></span>
+  <span><span class="label">Level</span><b id="hud-level">1</b></span>
+  <span><span class="label">Embers</span><b id="hud-embers">0/3</b></span>
+  <span><span class="label">Lives</span><b id="hud-lives">●●●</b></span>
+  <span><span class="label">Score</span><b id="hud-score">0</b></span>
+  <span><span class="label">Best</span><b id="best-score">0</b></span>
+  <span><span class="label">Fastest</span><b id="best-time">—</b></span>
+  <span><button id="mute-state" type="button">Sound on</button></span>
+</div>
+
+<div id="stage">
+  <div id="wrap">
+    <canvas id="game" width="308" height="308"></canvas>
+
+    <div id="screen-title" class="overlay">
+      <h2>🏮 LANTERN MAZE</h2>
+      <p>Pip the firefly carries the last lantern into the dark.</p>
+      <p>Gather every ember, then slip out through the glowing gate. Wisps drift the corridors — one touch costs a lantern.</p>
+      <p class="keys">Arrows / WASD to walk, or click a corridor to stroll there.<br>The map fills in as you explore. P pauses. M mutes.</p>
+      <p class="cta">Press Space or click to begin</p>
+    </div>
+
+    <div id="screen-pause" class="overlay hidden">
+      <h2>Paused</h2>
+      <p>Take a breath. The dark will wait.</p>
+      <p class="cta">Press P or Space to keep going</p>
+    </div>
+
+    <div id="screen-clear" class="overlay hidden">
+      <h2>Level <span id="clear-level">1</span> clear!</h2>
+      <p>The gate lets you through.</p>
+      <p>Par bonus: <b id="clear-bonus">0</b> &nbsp;·&nbsp; Score: <b id="clear-score">0</b></p>
+      <p class="cta">Press Space for the next level</p>
+    </div>
+
+    <div id="screen-over" class="overlay hidden">
+      <h2>The lantern went out</h2>
+      <p>You reached level <span id="over-level">1</span> with Score <span id="over-score">0</span>.</p>
+      <p class="cta">Press Space to try again</p>
+    </div>
+
+    <div id="screen-win" class="overlay hidden">
+      <h2>You lit the way home!</h2>
+      <p>All five mazes cleared.</p>
+      <p>Score: <b id="win-score">0</b> &nbsp;·&nbsp; Time: <b id="win-time">0:00</b></p>
+      <p class="cta">Press Space to keep going — endless mode</p>
+      <p class="keys">Or press R to start over.</p>
+    </div>
+
+    <div id="screen-endless" class="overlay hidden">
+      <h2>Endless dark</h2>
+      <p class="big">The mazes go on. How far can one small light go?</p>
+    </div>
+  </div>
+
+  <aside>
+    <h2>MAP — fills as you explore</h2>
+    <canvas id="minimap" width="196" height="196"></canvas>
+    <div class="legend">
+      <div><i style="background:#ffe9a8"></i>Pip (you)</div>
+      <div><i style="background:#ffd76a"></i>Ember</div>
+      <div><i style="background:#4ade80"></i>Exit gate</div>
+      <div><i style="background:#b388ff"></i>Wisp — keep away</div>
+    </div>
+    <h2 style="margin-top:14px">HOW TO PLAY</h2>
+    <div style="line-height:1.7">
+      Arrows / WASD — walk<br>
+      Click a corridor — walk there<br>
+      Gather every ember,<br>
+      then reach the glowing exit.<br>
+      Wisps cost a life. P pauses.<br>
+      M mutes the chimes.
+    </div>
+    <div style="margin-top:10px">Best <b id="best-score-2" style="color:var(--gold)">0</b></div>
+  </aside>
+</div>
+
+<footer>
+  A tiny game about a small light in a big dark. No libraries, no network — just a lantern.
+</footer>
+
+<script>
+  // The mute button is plain DOM; the module wires it to the synth.
+  document.getElementById('mute-state').addEventListener('click', function () {
+    document.dispatchEvent(new CustomEvent('lantern-mute-toggle'));
+  });
+  // Keep the sidebar best score in sync with the HUD one.
+  new MutationObserver(function () {
+    var a = document.getElementById('best-score');
+    var b = document.getElementById('best-score-2');
+    if (a && b) b.textContent = a.textContent;
+  }).observe(document.getElementById('best-score'), { childList: true, characterData: true, subtree: true });
+</script>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

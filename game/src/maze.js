@@ -1,145 +1,179 @@
-// The maze itself: generation by recursive backtracker (iterative, seeded), and breadth-first
-// search over the open corridors — the same search the click-to-walk autopilot and the level
-// layout both use. No browser in here: Node can import this file and check a maze directly.
+// Lantern Maze — maze generation (recursive backtracker) and BFS.
+// Grids are arrays of rows: 1 = wall, 0 = open floor. Sizes are odd.
+// Cells live on odd coordinates; even coordinates are walls between them.
 
-// Wall bits on a cell. A wall stands between two cells when both sides agree it is there;
-// generation carves matching pairs, so checking one side is enough.
-export const WALL_N = 1;
-export const WALL_E = 2;
-export const WALL_S = 4;
-export const WALL_W = 8;
+import { shuffle } from './random.js';
 
-// [dx, dy, wall on this cell, wall on the neighbour]
-export const DIRECTIONS = [
-  { dx: 0, dy: -1, wall: WALL_N, opposite: WALL_S, name: 'north' },
-  { dx: 1, dy: 0, wall: WALL_E, opposite: WALL_W, name: 'east' },
-  { dx: 0, dy: 1, wall: WALL_S, opposite: WALL_N, name: 'south' },
-  { dx: -1, dy: 0, wall: WALL_W, opposite: WALL_E, name: 'west' },
+export const WALL = 1;
+export const FLOOR = 0;
+
+const DIRS = [
+  { x: 0, y: -2 },
+  { x: 2, y: 0 },
+  { x: 0, y: 2 },
+  { x: -2, y: 0 },
 ];
 
-export function cellIndex(maze, x, y) {
-  return y * maze.cols + x;
-}
-
-export function inBounds(maze, x, y) {
-  return x >= 0 && y >= 0 && x < maze.cols && y < maze.rows;
-}
-
-/** True when the corridor from (x, y) toward `direction` is open (no wall). */
-export function isOpen(maze, x, y, direction) {
-  if (!inBounds(maze, x, y)) return false;
-  return (maze.walls[cellIndex(maze, x, y)] & direction.wall) === 0;
-}
-
-/** Every open neighbour of (x, y), as { x, y, direction }. */
-export function openNeighbours(maze, x, y) {
-  const found = [];
-  for (const direction of DIRECTIONS) {
-    const nx = x + direction.dx;
-    const ny = y + direction.dy;
-    if (isOpen(maze, x, y, direction) && inBounds(maze, nx, ny)) {
-      found.push({ x: nx, y: ny, direction });
-    }
+// Recursive-backtracker carve starting at (1, 1). Every floor cell is
+// reachable from every other floor cell by construction.
+export function generateMaze(size, rng) {
+  const grid = [];
+  for (let y = 0; y < size; y++) {
+    grid.push(new Array(size).fill(WALL));
   }
-  return found;
-}
-
-/**
- * Generate a perfect maze (every cell reachable, exactly one route between any two) with the
- * recursive-backtracker algorithm, driven by `random`. The same seed always carves the same maze.
- */
-export function generateMaze(cols, rows, random) {
-  const walls = new Uint8Array(cols * rows).fill(WALL_N | WALL_E | WALL_S | WALL_W);
-  const visited = new Uint8Array(cols * rows);
-  const maze = { cols, rows, walls };
-  const stack = [{ x: 0, y: 0 }];
-  visited[0] = 1;
+  const stack = [{ x: 1, y: 1 }];
+  grid[1][1] = FLOOR;
   while (stack.length > 0) {
-    const current = stack[stack.length - 1];
-    const unvisited = [];
-    for (const direction of DIRECTIONS) {
-      const nx = current.x + direction.dx;
-      const ny = current.y + direction.dy;
-      if (inBounds(maze, nx, ny) && !visited[cellIndex(maze, nx, ny)]) {
-        unvisited.push(direction);
+    const cur = stack[stack.length - 1];
+    const options = [];
+    for (const d of shuffle(rng, DIRS.slice())) {
+      const nx = cur.x + d.x;
+      const ny = cur.y + d.y;
+      if (nx > 0 && nx < size - 1 && ny > 0 && ny < size - 1 && grid[ny][nx] === WALL) {
+        options.push({ x: nx, y: ny, wx: cur.x + d.x / 2, wy: cur.y + d.y / 2 });
       }
     }
-    if (unvisited.length === 0) {
+    if (options.length === 0) {
       stack.pop();
       continue;
     }
-    const direction = unvisited[Math.floor(random() * unvisited.length)];
-    const nx = current.x + direction.dx;
-    const ny = current.y + direction.dy;
-    walls[cellIndex(maze, current.x, current.y)] &= ~direction.wall;
-    walls[cellIndex(maze, nx, ny)] &= ~direction.opposite;
-    visited[cellIndex(maze, nx, ny)] = 1;
-    stack.push({ x: nx, y: ny });
+    const next = options[0];
+    grid[next.wy][next.wx] = FLOOR;
+    grid[next.y][next.x] = FLOOR;
+    stack.push({ x: next.x, y: next.y });
   }
-  return maze;
+  return grid;
 }
 
-/**
- * Breadth-first distances from (sx, sy) over the open corridors: -1 where unreachable
- * (never, in a perfect maze), 0 at the start. Also the farthest cell, for placing the exit.
- */
-export function bfsDistances(maze, sx, sy) {
-  const dist = new Int32Array(maze.cols * maze.rows).fill(-1);
-  const queue = [{ x: sx, y: sy }];
-  dist[cellIndex(maze, sx, sy)] = 0;
-  let farthest = { x: sx, y: sy, distance: 0 };
-  for (let head = 0; head < queue.length; head += 1) {
-    const cell = queue[head];
-    const d = dist[cellIndex(maze, cell.x, cell.y)];
-    for (const next of openNeighbours(maze, cell.x, cell.y)) {
-      if (dist[cellIndex(maze, next.x, next.y)] !== -1) continue;
-      dist[cellIndex(maze, next.x, next.y)] = d + 1;
-      if (d + 1 > farthest.distance) farthest = { x: next.x, y: next.y, distance: d + 1 };
-      queue.push(next);
-    }
-  }
-  return { dist, farthest };
+export function inBounds(grid, x, y) {
+  return y >= 0 && y < grid.length && x >= 0 && x < grid[0].length;
 }
 
-/**
- * The shortest corridor route from (sx, sy) to (tx, ty), as a list of cells starting with the
- * start cell; an empty list when no route exists.
- */
-export function bfsPath(maze, sx, sy, tx, ty) {
-  if (sx === tx && sy === ty) return [{ x: sx, y: sy }];
-  const prev = new Int32Array(maze.cols * maze.rows).fill(-1);
+export function isOpen(grid, x, y) {
+  return inBounds(grid, x, y) && grid[y][x] === FLOOR;
+}
+
+// Breadth-first distances from (sx, sy) over open cells.
+// Returns a 2D array of distances (-1 = unreachable / wall).
+export function bfsDistances(grid, sx, sy) {
+  const h = grid.length;
+  const w = grid[0].length;
+  const dist = [];
+  for (let y = 0; y < h; y++) dist.push(new Array(w).fill(-1));
+  if (!isOpen(grid, sx, sy)) return dist;
   const queue = [{ x: sx, y: sy }];
-  prev[cellIndex(maze, sx, sy)] = cellIndex(maze, sx, sy);
-  for (let head = 0; head < queue.length; head += 1) {
-    const cell = queue[head];
-    for (const next of openNeighbours(maze, cell.x, cell.y)) {
-      const ni = cellIndex(maze, next.x, next.y);
-      if (prev[ni] !== -1) continue;
-      prev[ni] = cellIndex(maze, cell.x, cell.y);
-      if (next.x === tx && next.y === ty) {
-        const path = [{ x: tx, y: ty }];
-        let at = ni;
-        while (at !== cellIndex(maze, sx, sy)) {
-          at = prev[at];
-          path.push({ x: at % maze.cols, y: Math.floor(at / maze.cols) });
-        }
-        path.reverse();
-        return path;
+  dist[sy][sx] = 0;
+  let head = 0;
+  while (head < queue.length) {
+    const c = queue[head++];
+    const d = dist[c.y][c.x];
+    for (const step of [
+      { x: 0, y: -1 },
+      { x: 1, y: 0 },
+      { x: 0, y: 1 },
+      { x: -1, y: 0 },
+    ]) {
+      const nx = c.x + step.x;
+      const ny = c.y + step.y;
+      if (isOpen(grid, nx, ny) && dist[ny][nx] === -1) {
+        dist[ny][nx] = d + 1;
+        queue.push({ x: nx, y: ny });
       }
-      queue.push(next);
     }
   }
-  return [];
+  return dist;
 }
 
-/** A compact string of the maze layout: identical for identical mazes, for determinism checks. */
-export function serializeMaze(maze) {
-  let out = '';
-  for (let y = 0; y < maze.rows; y += 1) {
-    for (let x = 0; x < maze.cols; x += 1) {
-      out += maze.walls[cellIndex(maze, x, y)].toString(16);
+// Shortest open route from (sx, sy) to (tx, ty) as a list of cells,
+// not including the start cell. Empty array when unreachable.
+export function findPath(grid, sx, sy, tx, ty) {
+  if (!isOpen(grid, tx, ty)) return [];
+  const h = grid.length;
+  const w = grid[0].length;
+  const prev = [];
+  for (let y = 0; y < h; y++) prev.push(new Array(w).fill(null));
+  const queue = [{ x: sx, y: sy }];
+  prev[sy][sx] = { x: sx, y: sy };
+  let head = 0;
+  let found = false;
+  while (head < queue.length) {
+    const c = queue[head++];
+    if (c.x === tx && c.y === ty) {
+      found = true;
+      break;
     }
-    out += '\n';
+    for (const step of [
+      { x: 0, y: -1 },
+      { x: 1, y: 0 },
+      { x: 0, y: 1 },
+      { x: -1, y: 0 },
+    ]) {
+      const nx = c.x + step.x;
+      const ny = c.y + step.y;
+      if (isOpen(grid, nx, ny) && prev[ny][nx] === null) {
+        prev[ny][nx] = c;
+        queue.push({ x: nx, y: ny });
+      }
+    }
   }
-  return out;
+  if (!found) return [];
+  const path = [];
+  let cur = { x: tx, y: ty };
+  while (!(cur.x === sx && cur.y === sy)) {
+    path.push(cur);
+    cur = prev[cur.y][cur.x];
+  }
+  path.reverse();
+  return path;
+}
+
+// The open cell farthest (by BFS) from (sx, sy). Used for the exit gate.
+export function farthestCell(grid, sx, sy) {
+  const dist = bfsDistances(grid, sx, sy);
+  let best = { x: sx, y: sy };
+  let bestD = -1;
+  for (let y = 0; y < grid.length; y++) {
+    for (let x = 0; x < grid[0].length; x++) {
+      if (dist[y][x] > bestD) {
+        bestD = dist[y][x];
+        best = { x, y };
+      }
+    }
+  }
+  return best;
+}
+
+// The farthest open cell with at least two open neighbours — i.e. not a
+// dead end. The exit gate goes here, mid-corridor, so a wisp can never
+// sit in the only cell that leads out with Pip on one side and the gate
+// on the other and no way past it in a 1-wide passage.
+export function farthestJunction(grid, sx, sy) {
+  const dist = bfsDistances(grid, sx, sy);
+  let best = null;
+  let bestD = -1;
+  for (let y = 0; y < grid.length; y++) {
+    for (let x = 0; x < grid[0].length; x++) {
+      if (dist[y][x] < 0) continue;
+      let neighbours = 0;
+      for (const d of [
+        { x: 0, y: -1 },
+        { x: 1, y: 0 },
+        { x: 0, y: 1 },
+        { x: -1, y: 0 },
+      ]) {
+        if (isOpen(grid, x + d.x, y + d.y)) neighbours++;
+      }
+      if (neighbours < 2) continue;
+      if (dist[y][x] > bestD) {
+        bestD = dist[y][x];
+        best = { x, y };
+      }
+    }
+  }
+  return best || farthestCell(grid, sx, sy);
+}
+
+// Serialize a grid to one string (for byte-identical checks).
+export function serializeGrid(grid) {
+  return grid.map((row) => row.join('')).join('\n');
 }

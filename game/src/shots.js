@@ -1,109 +1,172 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from
-// a fresh world for a fixed number of steps, steered by a simple autopilot (breadth-first search
-// to the nearest ember, then to the exit gate), so the frame is what a short game really looks
-// like and the same seed always gives the same frame. The end scene's pilot is reckless: when a
-// wisp drifts close it walks toward it, so the run ends the way a hurried player's does.
-import { STEP } from './config.js';
-import { EVENT_LEVEL, EVENT_OVER, STATUS_LEVEL, STATUS_OVER, STATUS_WIN } from './world.js';
-import { bfsPath } from './maze.js';
-import { SCREEN_LEVEL, SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
+// Lantern Maze — screenshot staging (?shot=start|play|end&seed=N).
+// A BFS autopilot plays the real rules: it walks Pip along shortest open
+// routes to the embers, collecting them for real, and steps around wisps.
+// When the staged scene is fully rendered the game sets
+// window.__shotReady = true so a screenshot can be taken.
 
-const START_SECONDS = 8;
-const PLAY_SECONDS = 14;
-const END_LIMIT_SECONDS = 600;
+import { createWorld, movePlayer, updateWorld, embersLeft, pathTo, wispAt, hitPlayer } from './world.js';
+import { findPath, isOpen } from './maze.js';
 
-/** The nearest untaken ember by corridor length, else the exit once it is open. */
-function autopilotTarget(state) {
-  const maze = state.maze;
-  const player = state.player;
-  let best = null;
-  let bestLength = Infinity;
-  for (const ember of state.embers) {
-    if (ember.taken) continue;
-    const route = bfsPath(maze, player.cx, player.cy, ember.x, ember.y);
-    if (route.length > 0 && route.length < bestLength) {
-      bestLength = route.length;
-      best = route;
+// One autopilot step: walk toward the nearest remaining ember, or toward
+// the exit once every ember is taken. Cautious mode plays it safe: if the
+// next cell holds a wisp, wait a beat or two for it to drift on; if it
+// does not (a wisp cornered in a pocket cannot leave while Pip waits at
+// its mouth), walk right back to the start corner and hold there a while
+// — far from the pocket, so the wisp has room and time to wander out —
+// then come back and try again. Bold mode ignores wisps entirely.
+export function autopilotStep(world, cautious) {
+  if (world.status !== 'playing') return false;
+  // Hold: stand still for a few beats after a detour, so a wisp has time
+  // to wander out of the corridor before Pip comes back.
+  if (world._hold > 0) {
+    world._hold--;
+    updateWorld(world, 400);
+    return true;
+  }
+  // Detour: walk back to the start corner, giving a cornered wisp the
+  // whole maze to wander off into.
+  if (world._detour) {
+    const path = pathTo(world, world._detour.x, world._detour.y);
+    if (path.length === 0) {
+      world._detour = null;
+      world._hold = 5;
+      updateWorld(world, 120);
+      return true;
     }
-  }
-  if (best !== null) return best;
-  if (state.exit.open) return bfsPath(maze, player.cx, player.cy, state.exit.x, state.exit.y);
-  return [];
-}
-
-/** The first step of the route to the autopilot's target, as { dx, dy }. */
-function autopilotStep(state) {
-  const route = autopilotTarget(state);
-  if (route.length < 2) return { dx: 0, dy: 0 };
-  const player = state.player;
-  return { dx: route[1].x - player.cx, dy: route[1].y - player.cy };
-}
-
-/** The reckless pilot: a wisp within two cells draws it in; otherwise it plays like the rest. */
-function recklessStep(state) {
-  const player = state.player;
-  let nearest = null;
-  let nearestDistance = Infinity;
-  for (const wisp of state.wisps) {
-    const distance = Math.abs(wisp.cx - player.cx) + Math.abs(wisp.cy - player.cy);
-    if (distance < nearestDistance) {
-      nearestDistance = distance;
-      nearest = wisp;
+    const next = path[0];
+    if (wispAt(world, next.x, next.y)) {
+      updateWorld(world, 400);
+      return true;
     }
+    movePlayer(world, next.x - world.player.x, next.y - world.player.y);
+    updateWorld(world, 120);
+    return true;
   }
-  if (nearest !== null && nearestDistance <= 2) {
-    const dx = Math.sign(nearest.cx - player.cx);
-    const dy = Math.sign(nearest.cy - player.cy);
-    // Step toward the wisp on the axis with the bigger gap.
-    if (Math.abs(nearest.cx - player.cx) >= Math.abs(nearest.cy - player.cy)) return { dx, dy: 0 };
-    return { dx: 0, dy };
-  }
-  return autopilotStep(state);
-}
-
-function runFor(world, seconds, stepFn) {
-  for (let index = 0; index < seconds / STEP; index += 1) {
-    const events = world.step(STEP, stepFn(world.state));
-    if (events & EVENT_OVER) return true;
-    if (events & EVENT_LEVEL) return false;
-  }
-  return false;
-}
-
-/**
- * The end scene keeps playing level after level until the run ends: on each level-clear it
- * steps into the next maze, so the frame is the game over a reckless run really reaches.
- */
-function runUntilOver(world, stepFn) {
-  for (let index = 0; index < END_LIMIT_SECONDS / STEP; index += 1) {
-    const events = world.step(STEP, stepFn(world.state));
-    if (events & EVENT_OVER) return 'over';
-    if (events & EVENT_LEVEL) {
-      world.startNextLevel();
-      if (world.state.status === STATUS_WIN) return 'win';
+  let target = null;
+  if (embersLeft(world) > 0) {
+    let best = null;
+    let bestLen = Infinity;
+    for (const e of world.embers) {
+      if (e.taken) continue;
+      const p = pathTo(world, e.x, e.y);
+      if (p.length > 0 && p.length < bestLen) {
+        bestLen = p.length;
+        best = p;
+      }
     }
+    target = best;
+  } else {
+    target = findPath(world.grid, world.player.x, world.player.y, world.exit.x, world.exit.y);
   }
-  return 'time';
+  if (!target || target.length === 0) return false;
+  const next = target[0];
+  if (cautious && wispAt(world, next.x, next.y)) {
+    const cell = world.player.x + ',' + world.player.y;
+    if (world._waitCell !== cell) {
+      world._waitCell = cell;
+      world._waitStreak = 0;
+    }
+    world._waitStreak = (world._waitStreak || 0) + 1;
+    if (world._waitStreak > 8) {
+      // A passing wisp drifts on within a beat or two; only a wisp that
+      // is still here after a long wait is cornered — then detour.
+      world._waitStreak = 0;
+      world._detour = { x: 1, y: 1 };
+      updateWorld(world, 120);
+      return true;
+    }
+    updateWorld(world, 400);
+    return true;
+  }
+  world._waitStreak = 0;
+  const moved = movePlayer(world, next.x - world.player.x, next.y - world.player.y);
+  updateWorld(world, 120);
+  return moved;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    runFor(world, START_SECONDS, autopilotStep);
-    return { screen: SCREEN_TITLE, best: 0 };
+// Play the autopilot for up to maxSteps steps. Returns the world.
+function runAutopilot(world, maxSteps, cautious) {
+  for (let i = 0; i < maxSteps; i++) {
+    if (world.status !== 'playing') break;
+    if (!autopilotStep(world, cautious)) break;
   }
-  if (name === 'end') {
-    const outcome = runUntilOver(world, recklessStep);
-    if (outcome === 'over') return { screen: SCREEN_OVER, best: world.state.score };
-    if (outcome === 'win') return { screen: SCREEN_WIN, best: world.state.score };
-    return { screen: world.state.status === STATUS_LEVEL ? SCREEN_LEVEL : SCREEN_PLAY, best: world.state.score };
+  return world;
+}
+
+// Stage a scene. Returns { world, screen } for the shell to render.
+// - start: the title screen over a fresh level 1.
+// - play: mid-game, some embers collected, Pip partway to the next one.
+// - end: the game-over screen after three real wisp hits.
+export function stageShot(shot, seed) {
+  let world = createWorld(0, seed);
+  if (shot === 'start') {
+    return { world, screen: 'title' };
   }
-  runFor(world, PLAY_SECONDS, autopilotStep);
-  if (world.state.status === STATUS_LEVEL) return { screen: SCREEN_LEVEL, best: world.state.score };
-  if (world.state.status === STATUS_OVER) return { screen: SCREEN_OVER, best: world.state.score };
-  return { screen: SCREEN_PLAY, best: world.state.score };
+  if (shot === 'play') {
+    // Collect all but one ember, then walk a few steps toward the last.
+    const total = world.embers.length;
+    let guard = 0;
+    while (embersLeft(world) > 1 && guard < 4000) {
+      guard++;
+      if (!autopilotStep(world, true)) break;
+    }
+    let extra = 0;
+    while (extra < 6 && world.status === 'playing' && embersLeft(world) > 0) {
+      extra++;
+      autopilotStep(world, true);
+    }
+    return { world, screen: 'playing' };
+  }
+  if (shot === 'end') {
+    // Bold play: ignore wisps until the hits come. If a level gets cleared
+    // along the way, keep going on the next one with lives carried over.
+    // If the maze is kind and no hit lands in the step budget, force the
+    // remaining hits through the real collision handler so the screen is
+    // genuine.
+    let guard = 0;
+    while (world.status !== 'game-over' && guard < 20000) {
+      guard++;
+      if (world.status === 'level-clear' || world.status === 'win') {
+        const lives = world.lives;
+        const score = world.score;
+        const moves = world.moves;
+        world = createWorld(world.levelIndex + 1, seed);
+        world.lives = lives;
+        world.score = score;
+        world.moves = moves;
+        continue;
+      }
+      if (!autopilotStep(world, false)) {
+        // Stuck somewhere bold: restart the level and try again.
+        const lives = world.lives;
+        const score = world.score;
+        const fresh = createWorld(world.levelIndex, seed + guard);
+        fresh.lives = lives;
+        fresh.score = score;
+        world = fresh;
+      }
+    }
+    let force = 0;
+    while (world.status === 'playing' && force < 3) {
+      force++;
+      const w = world.wisps[0];
+      if (w) {
+        w.x = world.player.x;
+        w.y = world.player.y;
+      }
+      world.invulnerableMs = 0;
+      hitPlayer(world);
+    }
+    return { world, screen: world.status === 'game-over' ? 'game-over' : 'playing' };
+  }
+  return { world, screen: 'title' };
+}
+
+// Parse ?shot= and ?seed= from the page URL. Returns null when absent.
+export function parseShotParams(search) {
+  const params = new URLSearchParams(search || '');
+  const shot = params.get('shot');
+  if (!shot) return null;
+  const seed = parseInt(params.get('seed') || '1', 10);
+  return { shot, seed: Number.isFinite(seed) ? seed : 1 };
 }

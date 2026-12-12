@@ -1,78 +1,86 @@
-// All sound is tiny WebAudio beeps and chimes, synthesized on the spot — no audio files, no
-// network. The AudioContext is created lazily on the first sound (after a user gesture, so the
-// browser allows it); screenshot staging never creates one.
+// Lantern Maze — WebAudio synthesized sound effects.
+// Beeps and chimes only; no audio files, no libraries, no network.
+// The AudioContext is created lazily on the first user gesture.
 
-export function createSound() {
-  let context = null;
-  let muted = false;
+let ctx = null;
+let muted = false;
 
-  function ensure() {
-    if (context === null) {
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContextClass) return null;
-      context = new AudioContextClass();
-    }
-    if (context.state === 'suspended') void context.resume();
-    return context;
+function audio() {
+  if (ctx) return ctx;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  ctx = new AC();
+  return ctx;
+}
+
+function tone(freq, durMs, type, gain, whenMs) {
+  if (muted) return;
+  const ac = audio();
+  if (!ac) return;
+  if (ac.state === 'suspended') ac.resume();
+  const t0 = ac.currentTime + (whenMs || 0) / 1000;
+  const osc = ac.createOscillator();
+  const g = ac.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.setValueAtTime(freq, t0);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(gain || 0.12, t0 + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + durMs / 1000);
+  osc.connect(g);
+  g.connect(ac.destination);
+  osc.start(t0);
+  osc.stop(t0 + durMs / 1000 + 0.05);
+}
+
+export function setMuted(m) {
+  muted = !!m;
+}
+
+export function isMuted() {
+  return muted;
+}
+
+export function sfx(name) {
+  if (muted) return;
+  switch (name) {
+    case 'ember':
+      tone(880, 120, 'sine', 0.12);
+      tone(1318, 180, 'sine', 0.1, 70);
+      break;
+    case 'step':
+      tone(220, 40, 'triangle', 0.04);
+      break;
+    case 'hit':
+      tone(160, 220, 'sawtooth', 0.14);
+      tone(110, 260, 'sawtooth', 0.12, 60);
+      break;
+    case 'open':
+      tone(523, 140, 'sine', 0.11);
+      tone(659, 140, 'sine', 0.11, 90);
+      tone(784, 220, 'sine', 0.11, 180);
+      break;
+    case 'clear':
+      tone(523, 150, 'sine', 0.12);
+      tone(659, 150, 'sine', 0.12, 120);
+      tone(784, 150, 'sine', 0.12, 240);
+      tone(1046, 320, 'sine', 0.12, 360);
+      break;
+    case 'over':
+      tone(392, 200, 'triangle', 0.12);
+      tone(311, 200, 'triangle', 0.12, 160);
+      tone(233, 420, 'triangle', 0.12, 320);
+      break;
+    case 'win':
+      tone(523, 160, 'sine', 0.12);
+      tone(659, 160, 'sine', 0.12, 130);
+      tone(784, 160, 'sine', 0.12, 260);
+      tone(1046, 160, 'sine', 0.12, 390);
+      tone(1318, 420, 'sine', 0.12, 520);
+      break;
+    case 'click':
+      tone(660, 60, 'sine', 0.08);
+      break;
+    default:
+      break;
   }
-
-  /** One short tone: frequency in Hz, length in seconds, triangle wave, fading out. */
-  function tone(freq, seconds, when = 0, type = 'triangle', volume = 0.12) {
-    if (muted) return;
-    const ctx = ensure();
-    if (ctx === null) return;
-    const start = ctx.currentTime + when;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, start);
-    gain.gain.setValueAtTime(volume, start);
-    gain.gain.exponentialRampToValueAtTime(0.001, start + seconds);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(start);
-    osc.stop(start + seconds + 0.02);
-  }
-
-  return {
-    /** M toggles mute. */
-    get muted() {
-      return muted;
-    },
-    toggleMute() {
-      muted = !muted;
-      return muted;
-    },
-    /** A soft step tick as Pip slips into the next cell. */
-    step() {
-      tone(320, 0.05, 0, 'sine', 0.04);
-    },
-    /** Ember pickup: a bright two-note chime, rising with the combo. */
-    ember(combo) {
-      const base = 660 + Math.min(combo, 8) * 40;
-      tone(base, 0.12, 0, 'triangle', 0.12);
-      tone(base * 1.5, 0.18, 0.07, 'triangle', 0.1);
-    },
-    /** The exit gate swings open: a rising arpeggio. */
-    gateOpen() {
-      [523, 659, 784, 1047].forEach((freq, i) => tone(freq, 0.16, i * 0.08, 'triangle', 0.1));
-    },
-    /** Wisp touch: a low dull thud. */
-    hit() {
-      tone(140, 0.25, 0, 'sawtooth', 0.12);
-      tone(90, 0.3, 0.05, 'sine', 0.14);
-    },
-    /** Level complete: a short fanfare. */
-    level() {
-      [523, 659, 784, 1047, 1319].forEach((freq, i) => tone(freq, 0.22, i * 0.09, 'triangle', 0.11));
-    },
-    /** Game over: three falling notes. */
-    over() {
-      [392, 311, 233].forEach((freq, i) => tone(freq, 0.3, i * 0.16, 'sine', 0.11));
-    },
-    /** Win: a long bright run. */
-    win() {
-      [523, 659, 784, 1047, 784, 1047, 1319].forEach((freq, i) => tone(freq, 0.25, i * 0.11, 'triangle', 0.11));
-    },
-  };
 }

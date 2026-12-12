@@ -1,205 +1,247 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between six screens: title, play, paused, level-complete, game over and win.
-//
-// ?seed=N fixes the maze layout. ?shot=start|play|end (with &seed=N) stages that scene instead
-// of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createWorld, EVENT_EMBER, EVENT_EXIT_OPEN, EVENT_HIT, EVENT_LEVEL, EVENT_OVER, STATUS_WIN } from './world.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_LEVEL, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
-import { createSound } from './sound.js';
-import { stageShot } from './shots.js';
+// Lantern Maze — boot, fixed-step loop, screens, best score.
+// Browser only. The world logic lives in world.js and stays testable.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-/** Fastest full clear (five mazes), in seconds, kept beside the best score. */
-const BEST_TIME_KEY = 'lantern-maze.best-time';
+import { CELL, PALETTE, PLAYER, STORAGE_KEYS } from './config.js';
+import { createWorld, movePlayer, updateWorld, drainEvents, pathTo, embersLeft, exitOpen } from './world.js';
+import { drawMaze, drawMinimap, updateHud, formatTime } from './render.js';
+import { createInput } from './input.js';
+import { sfx, setMuted, isMuted } from './sound.js';
+import { stageShot, parseShotParams } from './shots.js';
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const $ = (id) => document.getElementById(id);
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(seed);
-const renderer = createRenderer(canvas);
-const sound = createSound();
-
-function readNumber(key) {
+function loadBest() {
   try {
-    return Number.parseFloat(window.localStorage.getItem(key) ?? '') || 0;
+    return {
+      score: parseInt(localStorage.getItem(STORAGE_KEYS.bestScore) || '0', 10) || 0,
+      time: parseInt(localStorage.getItem(STORAGE_KEYS.bestTime) || '0', 10) || 0,
+    };
   } catch {
-    return 0;
+    return { score: 0, time: 0 };
   }
 }
 
-function saveNumber(key, value) {
+function saveBest(score, timeMs) {
   try {
-    window.localStorage.setItem(key, String(value));
+    const best = loadBest();
+    if (score > best.score) localStorage.setItem(STORAGE_KEYS.bestScore, String(score));
+    if (timeMs > 0 && (best.time === 0 || timeMs < best.time)) {
+      localStorage.setItem(STORAGE_KEYS.bestTime, String(timeMs));
+    }
   } catch {
-    // Storage can be off (private windows): the best then lasts this visit only.
+    // Private mode / no storage: best score just stays in memory.
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
+function main() {
+  const canvas = $('game');
+  const ctx = canvas.getContext('2d');
+  const mapCanvas = $('minimap');
+  const mapCtx = mapCanvas.getContext('2d');
+  const hud = {
+    time: $('hud-time'),
+    moves: $('hud-moves'),
+    level: $('hud-level'),
+    embers: $('hud-embers'),
+    lives: $('hud-lives'),
+    score: $('hud-score'),
+  };
+  const screens = {
+    title: $('screen-title'),
+    pause: $('screen-pause'),
+    'level-clear': $('screen-clear'),
+    'game-over': $('screen-over'),
+    win: $('screen-win'),
+    endless: $('screen-endless'),
+  };
+  const best = loadBest();
+  $('best-score').textContent = String(best.score);
+  $('best-time').textContent = best.time ? formatTime(best.time) : '—';
 
-function runGame() {
-  const input = createInput(canvas, (x, y) => {
-    // A click inside the maze sets a walk target; anywhere else is a plain confirm press.
-    const o = world.state.origin;
-    const maze = world.state.maze;
-    const cx = Math.floor((x - o.x) / o.cell);
-    const cy = Math.floor((y - o.y) / o.cell);
-    if (cx < 0 || cy < 0 || cx >= maze.cols || cy >= maze.rows) return false;
-    world.setPathTarget(cx, cy);
-    return true;
-  });
-  let screen = SCREEN_TITLE;
-  let best = readNumber(BEST_KEY);
-  let bestTime = readNumber(BEST_TIME_KEY);
-  let accumulator = 0;
-  let last = performance.now();
-  let lastMoves = 0;
+  const shotParams = parseShotParams(window.location.search);
+  let world = null;
+  let screen = 'title'; // title | playing | pause | level-clear | game-over | win | endless
+  let seed = 1;
+  let autoPath = [];
+  let lastStepAt = 0;
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function saveBestScore() {
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveNumber(BEST_KEY, best);
+  // Show exactly one overlay screen; 'playing' hides them all.
+  function showScreen(name) {
+    screen = name;
+    for (const k of Object.keys(screens)) {
+      screens[k].classList.toggle('hidden', k !== name);
     }
   }
 
-  function saveBestTime() {
-    if (world.state.status === STATUS_WIN && (bestTime === 0 || world.state.timer < bestTime)) {
-      bestTime = world.state.timer;
-      saveNumber(BEST_TIME_KEY, bestTime);
-    }
+  function startLevel(levelIndex, keepScore) {
+    const prevScore = keepScore && world ? world.score : 0;
+    const prevLives = keepScore && world ? world.lives : PLAYER.lives;
+    world = createWorld(levelIndex, seed);
+    world.score = prevScore;
+    world.lives = prevLives;
+    autoPath = [];
+    canvas.width = world.size * CELL;
+    canvas.height = world.size * CELL;
+    showScreen('playing');
   }
 
   function startGame() {
-    world.reset();
-    lastMoves = 0;
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. Level 1. ${LIVES} lives. Gather the embers, then find the exit.`);
+    seed = Math.floor(Math.random() * 100000) + 1;
+    startLevel(0, false);
+    sfx('click');
   }
 
-  function endGame() {
-    screen = SCREEN_OVER;
-    saveBestScore();
-    sound.over();
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function winGame() {
-    screen = SCREEN_WIN;
-    saveBestScore();
-    saveBestTime();
-    sound.win();
-    announce(`Every maze lit. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = sound.toggleMute();
-      announce(muted ? 'Sound off.' : 'Sound on.');
+  function nextLevel() {
+    const idx = world.levelIndex + 1;
+    if (idx >= 5 && !world.endless) {
+      // Won all five: show the win screen, endless continues from there.
+      showScreen('win');
+      saveBest(world.score, world.timeMs);
+      sfx('win');
+      return;
     }
-    if (actions & ACTION_CONFIRM && screen === SCREEN_TITLE) startGame();
-    else if (actions & ACTION_CONFIRM && screen === SCREEN_OVER) startGame();
-    else if (actions & ACTION_CONFIRM && screen === SCREEN_LEVEL) {
-      world.startNextLevel();
-      if (world.state.status === STATUS_WIN) winGame();
-      else {
-        screen = SCREEN_PLAY;
-        announce(`Level ${world.state.level}.`);
+    startLevel(idx, true);
+  }
+
+  function enterEndless() {
+    startLevel(5, true);
+    showScreen('endless');
+    setTimeout(() => {
+      if (screen === 'endless') showScreen('playing');
+    }, 1800);
+  }
+
+  function handleEvents() {
+    for (const ev of drainEvents(world)) {
+      if (ev === 'ember') sfx('ember');
+      if (ev === 'hit') sfx('hit');
+      if (ev === 'open') sfx('open');
+      if (ev === 'clear') {
+        sfx('clear');
+        saveBest(world.score, world.timeMs);
+        if (world.status === 'win') {
+          $('win-score').textContent = String(world.score);
+          $('win-time').textContent = formatTime(world.timeMs);
+          showScreen('win');
+        } else {
+          $('clear-level').textContent = String(world.level);
+          $('clear-bonus').textContent = world.lastClear ? String(world.lastClear.parBonus) : '0';
+          $('clear-score').textContent = String(world.score);
+          showScreen('level-clear');
+        }
       }
-    } else if (actions & ACTION_CONFIRM && screen === SCREEN_WIN) {
-      world.startEndless();
-      screen = SCREEN_PLAY;
-      announce(`Endless level ${world.state.level}.`);
-    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+    }
+    if (world.status === 'game-over') {
+      $('over-level').textContent = String(world.level);
+      $('over-score').textContent = String(world.score);
+      saveBest(world.score, world.timeMs);
+      sfx('over');
+      showScreen('game-over');
     }
   }
 
-  function step() {
-    const events = world.step(STEP, input.direction());
-    if (world.state.moves > lastMoves) {
-      lastMoves = world.state.moves;
-      sound.step();
-    }
-    if (events & EVENT_EMBER) {
-      sound.ember(world.state.embersGot);
-      announce(`Ember ${world.state.embersGot} of ${world.state.embersTotal}.`);
-    }
-    if (events & EVENT_EXIT_OPEN) {
-      sound.gateOpen();
-      announce('The exit gate is open. Reach it!');
-    }
-    if (events & EVENT_HIT) {
-      sound.hit();
-      announce(world.state.lives === 1 ? 'A wisp caught you. 1 life left.' : `A wisp caught you. ${world.state.lives} lives left.`);
-    }
-    if (events & EVENT_LEVEL) {
-      screen = SCREEN_LEVEL;
-      sound.level();
-      announce(`Level ${world.state.level} clear. Bonus ${world.state.levelBonus}.`);
-    } else if (events & EVENT_OVER) {
-      endGame();
-    }
+  function stepPlayer(dx, dy) {
+    if (screen !== 'playing' || !world) return;
+    autoPath = [];
+    if (movePlayer(world, dx, dy)) sfx('step');
+    handleEvents();
   }
 
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && screen === SCREEN_PLAY) {
-        step();
-        accumulator -= STEP;
+  // The HUD mute button dispatches this; the M key does the same.
+  document.addEventListener('lantern-mute-toggle', () => {
+    setMuted(!isMuted());
+    $('mute-state').textContent = isMuted() ? 'Muted' : 'Sound on';
+  });
+
+  const input = createInput(canvas, {
+    onStep: (dx, dy) => stepPlayer(dx, dy),
+    onPause: () => {
+      if (screen === 'playing') {
+        showScreen('pause');
+        sfx('click');
+      } else if (screen === 'pause') {
+        showScreen('playing');
+        sfx('click');
       }
+    },
+    onMute: () => {
+      setMuted(!isMuted());
+      $('mute-state').textContent = isMuted() ? 'Muted' : 'Sound on';
+    },
+    onConfirm: () => {
+      if (screen === 'title') startGame();
+      else if (screen === 'level-clear') nextLevel();
+      else if (screen === 'game-over') startGame();
+      else if (screen === 'win') enterEndless();
+      else if (screen === 'endless') showScreen('playing');
+    },
+    onRestart: () => {
+      if (screen === 'win' || screen === 'game-over') startGame();
+    },
+    onClickCell: (cx, cy) => {
+      if (screen !== 'playing' || !world) return;
+      if (cx === world.player.x && cy === world.player.y) return;
+      autoPath = pathTo(world, cx, cy);
+    },
+    isPlaying: () => screen === 'playing' && !!world && world.status === 'playing',
+  });
+
+  // Staged screenshots: render the scene once, then signal readiness.
+  if (shotParams) {
+    seed = shotParams.seed;
+    const staged = stageShot(shotParams.shot, seed);
+    world = staged.world;
+    canvas.width = world.size * CELL;
+    canvas.height = world.size * CELL;
+    if (staged.screen === 'title') {
+      showScreen('title');
+      $('best-score').textContent = String(loadBest().score);
+    } else if (staged.screen === 'game-over') {
+      $('over-level').textContent = String(world.level);
+      $('over-score').textContent = String(world.score);
+      showScreen('game-over');
     } else {
-      accumulator = 0;
+      showScreen('playing');
     }
-    renderer.draw(world, screen, best);
+    updateHud(hud, world);
+    drawMaze(ctx, world);
+    drawMinimap(mapCtx, world);
+    window.__shotReady = true;
+    return;
   }
 
-  // R restarts from the win screen; leaving the tab pauses a running game.
-  window.addEventListener('keydown', (event) => {
-    if (event.code === 'KeyR' && screen === SCREEN_WIN) startGame();
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+  // Normal play: fixed-step loop.
+  startLevel(0, false);
+  showScreen('title');
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(100, now - last);
+    last = now;
+    input.tick(now, PLAYER.moveCooldownMs);
+    if (screen === 'playing' && world) {
+      updateWorld(world, dt);
+      // Auto-walk the click-to-walk queue, one step per cooldown.
+      if (autoPath.length > 0 && now - lastStepAt >= PLAYER.moveCooldownMs) {
+        lastStepAt = now;
+        const next = autoPath[0];
+        const dx = next.x - world.player.x;
+        const dy = next.y - world.player.y;
+        if (movePlayer(world, dx, dy)) {
+          autoPath.shift();
+          sfx('step');
+        } else {
+          autoPath = [];
+        }
+        handleEvents();
+      }
+      handleEvents();
+      updateHud(hud, world);
+      drawMaze(ctx, world);
+      drawMinimap(mapCtx, world);
     }
-  });
-
-  announce('Lantern Maze. Press Space or click to start.');
+    requestAnimationFrame(frame);
+  }
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+document.addEventListener('DOMContentLoaded', main);

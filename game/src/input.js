@@ -1,76 +1,88 @@
-// Keyboard and pointer input. Held arrow/WASD keys give a steering direction; one-shot presses
-// (start, restart, pause, mute) are queued as bit flags and taken once by the loop, so a press
-// between two frames is never lost and never counted twice. A click on the maze sets a walk
-// target: the world routes Pip there along the shortest open corridor.
+// Lantern Maze — keyboard + click-to-walk input.
+// Browser only. Hands the game a step queue and pause/mute/confirm hooks.
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_MUTE = 4;
+const KEY_DIRS = {
+  ArrowUp: { x: 0, y: -1 },
+  ArrowDown: { x: 0, y: 1 },
+  ArrowLeft: { x: -1, y: 0 },
+  ArrowRight: { x: 1, y: 0 },
+  w: { x: 0, y: -1 },
+  s: { x: 0, y: 1 },
+  a: { x: -1, y: 0 },
+  d: { x: 1, y: 0 },
+  W: { x: 0, y: -1 },
+  S: { x: 0, y: 1 },
+  A: { x: -1, y: 0 },
+  D: { x: 1, y: 0 },
+};
 
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-const MUTE = new Set(['KeyM']);
+export function createInput(canvas, hooks) {
+  // hooks: { onStep(dx,dy), onPause(), onMute(), onConfirm(), onRestart(),
+  //          onClickCell(x,y), isPlaying() }
+  let held = null;
+  let heldAt = 0;
 
-export function createInput(target, onWalkTarget) {
-  const held = { up: false, down: false, left: false, right: false };
-  let actions = 0;
+  function onKeyDown(ev) {
+    if (ev.repeat) return;
+    const k = ev.key;
+    if (k === ' ' || k === 'Spacebar') {
+      ev.preventDefault();
+      hooks.onConfirm();
+      return;
+    }
+    if (k === 'p' || k === 'P' || k === 'Escape') {
+      hooks.onPause();
+      return;
+    }
+    if (k === 'm' || k === 'M') {
+      hooks.onMute();
+      return;
+    }
+    if (k === 'r' || k === 'R') {
+      hooks.onRestart();
+      return;
+    }
+    const dir = KEY_DIRS[k];
+    if (dir) {
+      ev.preventDefault();
+      held = dir;
+      heldAt = performance.now();
+      hooks.onStep(dir.x, dir.y);
+    }
+  }
 
-  window.addEventListener('keydown', (event) => {
-    if (UP.has(event.code)) held.up = true;
-    else if (DOWN.has(event.code)) held.down = true;
-    else if (LEFT.has(event.code)) held.left = true;
-    else if (RIGHT.has(event.code)) held.right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else if (MUTE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_MUTE;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    if (UP.has(event.code)) held.up = false;
-    else if (DOWN.has(event.code)) held.down = false;
-    else if (LEFT.has(event.code)) held.left = false;
-    else if (RIGHT.has(event.code)) held.right = false;
-  });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    held.up = false;
-    held.down = false;
-    held.left = false;
-    held.right = false;
-  });
-  target.addEventListener('pointerdown', (event) => {
-    const rect = target.getBoundingClientRect();
-    // Convert the click to logical field coordinates (the canvas is scaled to fit).
-    const scale = Math.min(rect.width / 1280, rect.height / 720);
-    const offsetX = (rect.width - 1280 * scale) / 2;
-    const offsetY = (rect.height - 720 * scale) / 2;
-    const x = (event.clientX - rect.left - offsetX) / scale;
-    const y = (event.clientY - rect.top - offsetY) / scale;
-    if (onWalkTarget(x, y)) return;
-    actions |= ACTION_CONFIRM;
-  });
+  function onKeyUp(ev) {
+    const dir = KEY_DIRS[ev.key];
+    if (dir && held === dir) held = null;
+  }
 
+  function onClick(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    const cx = Math.floor(((ev.clientX - rect.left) * scaleX) / 28);
+    const cy = Math.floor(((ev.clientY - rect.top) * scaleY) / 28);
+    hooks.onClickCell(cx, cy);
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('click', onClick);
+
+  // Held-key auto-repeat: one step per cooldown while a key stays down.
+  // The main loop calls tick(now) every frame.
   return {
-    /** The held steering direction, one cell step at a time; vertical wins over horizontal. */
-    direction() {
-      const dy = (held.down ? 1 : 0) - (held.up ? 1 : 0);
-      const dx = (held.right ? 1 : 0) - (held.left ? 1 : 0);
-      if (dy !== 0) return { dx: 0, dy };
-      return { dx, dy: 0 };
+    tick(now, cooldownMs) {
+      if (!held || !hooks.isPlaying()) return;
+      if (now - heldAt >= cooldownMs) {
+        heldAt = now;
+        hooks.onStep(held.x, held.y);
+      }
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    destroy() {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      canvas.removeEventListener('click', onClick);
     },
   };
 }
